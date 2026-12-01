@@ -165,8 +165,11 @@
                 let relYaw = rot.y - this.yawOffset;
                 let relPitch = rot.x - this.pitchOffset;
 
-                relYaw = (relYaw + 180) % 360 - 180;
-                relPitch = (relPitch + 180) % 360 - 180;
+                // Into -180..180. JavaScript's % keeps the sign, so add 360 before the second %.
+                // The body's pan servo turns all the way round and takes the short way to
+                // this heading, so the jump from +180 to -180 behind the operator is harmless.
+                relYaw = ((relYaw + 180) % 360 + 360) % 360 - 180;
+                relPitch = ((relPitch + 180) % 360 + 360) % 360 - 180;
 
                 // Update 2D UI
                 if (this.valPan && this.valTilt) {
