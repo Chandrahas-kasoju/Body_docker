@@ -6,7 +6,9 @@ services:
     container_name: hospibot_container
     # Required for the robot to be accessible on the network
     network_mode: host
-    restart: unless-stopped
+    # "always" also brings the nodes back at the next boot after a manual
+    # docker stop / docker kill; "unless-stopped" left them off for good.
+    restart: always
     stdin_open: true
     tty: true
     # --- NEW SECTION: CAMERA ACCESS ---
