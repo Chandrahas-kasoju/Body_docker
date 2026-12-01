@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>VR Teleop - Hospibot</title>
+    <script src="https://aframe.io/releases/1.4.2/aframe.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/roslib@1/build/roslib.min.js"></script>
+    <!-- Sets window.ROSBRIDGE_PORT; served by vr_web_server -->
+    <script src="config.js"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&display=swap" rel="stylesheet">
+    <style>
+        body { 
+            margin: 0; 
+            overflow: hidden; 
+            font-family: 'Inter', sans-serif; 
+            color: #fff;
+            background: linear-gradient(-45deg, #09090b, #111827, #0f172a, #020617);
+            background-size: 400% 400%;
+            animation: gradientBG 15s ease infinite;
+        }
+        @keyframes gradientBG {
+            0% { background-position: 0% 50%; }
+            50% { background-position: 100% 50%; }
+            100% { background-position: 0% 50%; }
+        }
+        .glass-panel {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            z-index: 1000;
+            background: rgba(15, 23, 42, 0.4);
+            backdrop-filter: blur(16px);
+            -webkit-backdrop-filter: blur(16px);
+            border: 1px solid rgba(255, 255, 255, 0.15);
+            border-radius: 20px;
+            padding: 28px;
+            box-shadow: 0 10px 40px rgba(0, 0, 0, 0.5), inset 0 0 0 1px rgba(255, 255, 255, 0.05);
+            max-width: 320px;
+            transition: all 0.4s cubic-bezier(0.4, 0, 0.2, 1);
+        }
+        .glass-panel:hover {
+            box-shadow: 0 15px 50px rgba(0, 0, 0, 0.6), inset 0 0 0 1px rgba(255, 255, 255, 0.1);
+            transform: translateY(-2px);
+        }
+        h1 { margin: 0 0 10px 0; font-size: 20px; font-weight: 800; background: -webkit-linear-gradient(#4ade80, #3b82f6); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+        .status-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; font-size: 14px; }
+        .indicator { width: 10px; height: 10px; border-radius: 50%; background: #ef4444; box-shadow: 0 0 10px #ef4444; }
+        .indicator.connected { background: #22c55e; box-shadow: 0 0 10px #22c55e; }
+        .btn {
+            background: linear-gradient(135deg, #3b82f6 0%, #2563eb 100%);
+            color: white;
+            border: none;
+            padding: 10px 16px;
+            border-radius: 8px;
+            cursor: pointer;
+            font-weight: 600;
+            font-size: 14px;
+            width: 100%;
+            margin-top: 15px;
+            box-shadow: 0 4px 15px rgba(37, 99, 235, 0.4);
+            transition: transform 0.1s, box-shadow 0.1s;
+        }
+        .btn:hover { transform: translateY(-2px); box-shadow: 0 6px 20px rgba(37, 99, 235, 0.6); }
+        .btn:active { transform: translateY(0); }
+        #debug-info { margin-top: 15px; font-family: monospace; font-size: 12px; color: #94a3b8; }
+    </style>
+</head>
+<body>
+    <div class="glass-panel" id="ui-panel">
+        <h1>Hospibot VR</h1>
+        <div class="status-row">
+            <span>ROS Connection</span>
+            <div class="indicator" id="ros-indicator"></div>
+        </div>
+        <div class="status-row">
+            <span>Data Stream</span>
+            <div class="indicator" id="stream-indicator"></div>
+        </div>
+        <button class="btn" id="zero-btn">Zero Orientation</button>
+        <button class="btn" id="view-btn">View: Thermal + radar</button>
+        <div id="debug-info">
+            Pan: <span id="val-pan">0.00</span>°<br>
+            Tilt: <span id="val-tilt">0.00</span>°
+        </div>
+    </div>
+
+    <!-- Hidden MJPEG Image element for grabbing the stream -->
+    <!-- Assuming web_video_server is running on port 8080. Update IP if accessing from Meta Quest! -->
+    <!-- We will dynamically set the src based on window.location.hostname to make it easier for Meta Quest -->
+    <img id="mjpeg-stream" crossorigin="anonymous" style="display:none;" />
+    
+    <!-- Canvas to draw the image onto, which A-Frame will use as a texture -->
+    <canvas id="texture-canvas" width="768" height="576" style="display:none;"></canvas>
+
+    <script>
+        AFRAME.registerComponent('dynamic-texture', {
+            init: function () {
+                this.canvas = document.getElementById('texture-canvas');
+                this.ctx = this.canvas.getContext('2d', { willReadFrequently: true });
+                this.img = document.getElementById('mjpeg-stream');
+            },
+            tick: function () {
+                if (this.img.complete && this.img.naturalWidth > 0) {
+                    this.ctx.drawImage(this.img, 0, 0, this.canvas.width, this.canvas.height);
+                    const mesh = this.el.getObject3D('mesh');
+                    if (mesh && mesh.material && mesh.material.map) {
+                        mesh.material.map.needsUpdate = true;
+                    }
+                }
+            }
+        });
+
+        AFRAME.registerComponent('vr-teleop-controller', {
+            init: function () {
+                this.yawOffset = 0;
+                this.pitchOffset = 0;
+                this.cameraEl = document.getElementById('player-camera');
+                
+                const zeroOrientation = () => {
+                    if(!this.cameraEl) return;
+                    const rot = this.cameraEl.getAttribute('rotation');
+                    this.yawOffset = rot.y;
+                    this.pitchOffset = rot.x;
+                };
+
+                // Expose zeroing function to 2D UI
+                document.getElementById('zero-btn').addEventListener('click', zeroOrientation);
+                
+                this.valPan = document.getElementById('val-pan');
+                this.valTilt = document.getElementById('val-tilt');
+                this.hudText = document.getElementById('vr-hud-text');
+                this.lastPublishTime = 0;
+                
+                this.safetyEngaged = false;
+                const setSafetyTrue = () => { this.safetyEngaged = true; };
+                const setSafetyFalse = () => { this.safetyEngaged = false; };
+
+                setTimeout(() => {
+                    const leftHand = document.getElementById('left-hand');
+                    const rightHand = document.getElementById('right-hand');
+                    if (leftHand) {
+                        // Trigger as safety
+                        leftHand.addEventListener('triggerdown', setSafetyTrue);
+                        leftHand.addEventListener('triggerup', setSafetyFalse);
+                    }
+                    if (rightHand) {
+                        // Trigger as safety
+                        rightHand.addEventListener('triggerdown', setSafetyTrue);
+                        rightHand.addEventListener('triggerup', setSafetyFalse);
+                        
+                        // B button as reset
+                        rightHand.addEventListener('bbuttondown', zeroOrientation);
+
+                        // A button switches between the camera view and thermal + radar
+                        rightHand.addEventListener('abuttondown', () => { if (typeof nextView === 'function') nextView(); });
+                    }
+                }, 1000);
+            },
+            tick: function (time, timeDelta) {
+                if(!this.cameraEl) return;
+                
+                const rot = this.cameraEl.getAttribute('rotation');
+                
+                let relYaw = rot.y - this.yawOffset;
+                let relPitch = rot.x - this.pitchOffset;
+
+                relYaw = (relYaw + 180) % 360 - 180;
+                relPitch = (relPitch + 180) % 360 - 180;
+
+                // Update 2D UI
+                if (this.valPan && this.valTilt) {
+                    this.valPan.innerText = relYaw.toFixed(2);
+                    this.valTilt.innerText = relPitch.toFixed(2);
+                }
+
+                // Update VR HUD
+                if (this.hudText) {
+                    const safetyColor = this.safetyEngaged ? "#4ade80" : "#ef4444";
+                    const safetyText = this.safetyEngaged ? "ON" : "OFF";
+                    const viewLabel = (typeof currentViewLabel === 'function') ? currentViewLabel() : '';
+                    this.hudText.setAttribute('value', `Pan: ${relYaw.toFixed(2)} | Tilt: ${relPitch.toFixed(2)}\nSafety: ${safetyText} | View: ${viewLabel} (A)`);
+                    this.hudText.setAttribute('color', safetyColor);
+                }
+
+                // Publish at 20Hz (every 50ms)
+                if (time - this.lastPublishTime > 50) {
+                    if (typeof cmdPub !== 'undefined') {
+                        const cmdMsg = new ROSLIB.Message({
+                            x: relYaw,
+                            y: relPitch,
+                            z: this.safetyEngaged ? 1.0 : 0.0
+                        });
+                        cmdPub.publish(cmdMsg);
+                    }
+                    this.lastPublishTime = time;
+                }
+            }
+        });
+    </script>
+    <a-scene background="color: #09090b" vr-teleop-controller>
+        <a-entity id="left-hand" oculus-touch-controls="hand: left"></a-entity>
+        <a-entity id="right-hand" oculus-touch-controls="hand: right"></a-entity>
+        <!-- Camera entity -->
+        <a-entity id="player-rig">
+            <a-camera id="player-camera" position="0 1.6 0" look-controls="pointerLockEnabled: false">
+                <!-- Video feed locked to camera view, smaller size but FULL 192x168 pixel resolution -->
+                <a-plane id="video-plane" position="0 0 -1" width="0.96" height="0.72" material="shader: flat; src: #texture-canvas" transparent="true" dynamic-texture></a-plane>
+                
+                <!-- HUD Text locked to camera view -->
+                <a-text id="vr-hud-text" value="Pan: 0.00 | Tilt: 0.00\nSafety: OFF" position="0 -0.48 -1" align="center" color="#ef4444" width="1.5"></a-text>
+            </a-camera>
+        </a-entity>
+    </a-scene>
+
+    <script>
+        const host = window.location.hostname || 'localhost';
+        
+        // 1. Setup Secure ROS Connection
+        const ros = new ROSLIB.Ros({
+            url: `wss://${host}:${window.ROSBRIDGE_PORT || 9090}`
+        });
+
+        ros.on('connection', () => {
+            document.getElementById('ros-indicator').classList.add('connected');
+            console.log('Connected to websocket server.');
+        });
+        ros.on('error', (error) => {
+            console.log('Error connecting to websocket server: ', error);
+        });
+        ros.on('close', () => {
+            document.getElementById('ros-indicator').classList.remove('connected');
+            console.log('Connection to websocket server closed.');
+        });
+
+        // 2. Publisher for VR commands
+        const cmdPub = new ROSLIB.Topic({
+            ros: ros,
+            name: '/vr_head_commands',
+            messageType: 'geometry_msgs/Vector3'
+        });
+
+        // 3. Setup Image Stream via WebSocket (Bypassing web_video_server)
+        const streamImg = document.getElementById('mjpeg-stream');
+
+        // The views the operator can switch between. Only the one being shown is
+        // subscribed, so the other costs no bandwidth.
+        //   canvas : size of the texture the image is drawn on
+        //   height : height of the video plane in the headset (its width stays 0.96)
+        const views = [
+            { label: 'Thermal + radar', topic: '/vr/thermal_radar/compressed', canvas: [768, 576], height: 0.72 },
+            { label: 'Camera', topic: '/hospibot/image_raw/compressed', canvas: [192, 168], height: 0.84 }
+        ];
+        let viewIndex = 0;
+        let imageSub = null;
+
+        function currentViewLabel() { return views[viewIndex].label; }
+
+        function showView(index) {
+            viewIndex = index;
+            const view = views[viewIndex];
+            if (imageSub) imageSub.unsubscribe();
+
+            const canvas = document.getElementById('texture-canvas');
+            canvas.width = view.canvas[0];
+            canvas.height = view.canvas[1];
+            const plane = document.getElementById('video-plane');
+            if (plane) {
+                plane.setAttribute('height', view.height);
+                // The texture was created for the old canvas size; drop it so it is rebuilt at the new size
+                const mesh = plane.getObject3D('mesh');
+                if (mesh && mesh.material && mesh.material.map) {
+                    mesh.material.map.dispose();
+                    mesh.material.map.needsUpdate = true;
+                }
+            }
+            document.getElementById('view-btn').innerText = 'View: ' + view.label;
+            document.getElementById('stream-indicator').classList.remove('connected');
+
+            imageSub = new ROSLIB.Topic({
+                ros: ros,
+                name: view.topic,
+                messageType: 'sensor_msgs/CompressedImage'
+            });
+            imageSub.subscribe((msg) => {
+                // Convert base64 data to image source
+                streamImg.src = "data:image/jpeg;base64," + msg.data;
+                document.getElementById('stream-indicator').classList.add('connected');
+            });
+        }
+
+        function nextView() { showView((viewIndex + 1) % views.length); }
+
+        document.getElementById('view-btn').addEventListener('click', nextView);
+        showView(0);
+
+    </script>
+</body>
+</html>
